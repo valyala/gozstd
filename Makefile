@@ -71,6 +71,7 @@ release:
 	GOOS=linux GOARCH=ppc64le $(MAKE) libzstd.a
 	GOOS=linux_musl GOARCH=amd64 $(MAKE) libzstd.a
 	GOOS=linux_musl GOARCH=arm64 $(MAKE) libzstd.a
+	GOOS=linux GOARCH=riscv64 $(MAKE) libzstd.a
 	GOOS=darwin GOARCH=arm64 $(MAKE) libzstd.a
 	GOOS=darwin GOARCH=amd64 $(MAKE) libzstd.a
 	GOOS=windows GOARCH=amd64 $(MAKE) libzstd.a
