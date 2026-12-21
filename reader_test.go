@@ -174,6 +174,61 @@ func TestReaderMultiFrames(t *testing.T) {
 	}
 }
 
+func TestReaderWindowTooLarge(t *testing.T) {
+	f := func(windowLog byte) {
+		t.Helper()
+		// frame header: magic number, descriptor without content size, window descriptor
+		src := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, (windowLog - 10) << 3}
+		zr := NewReader(bytes.NewReader(src))
+		defer zr.Release()
+		_, err := ioutil.ReadAll(zr)
+		if err == nil {
+			t.Fatalf("expecting error for windowLog=%d", windowLog)
+		}
+		if !strings.Contains(err.Error(), "too much memory") {
+			t.Fatalf("unexpected error for windowLog=%d: %s", windowLog, err)
+		}
+		if len(zr.staticStreamBuf) != streamInitSize {
+			t.Fatalf("unexpected stream buffer size for windowLog=%d; got %d; want %d", windowLog, len(zr.staticStreamBuf), streamInitSize)
+		}
+	}
+	f(28)
+	f(31)
+}
+
+func TestReaderMultiFramesWindowSizes(t *testing.T) {
+	var bb, origData bytes.Buffer
+	for _, wlog := range []int{10, 22, 15, 24, 12} {
+		data := []byte(newTestString(256*1024, 20))
+		origData.Write(data)
+		zw := NewWriterParams(&bb, &WriterParams{WindowLog: wlog})
+		if _, err := zw.Write(data); err != nil {
+			t.Fatalf("cannot compress data with windowLog=%d: %s", wlog, err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("cannot close writer with windowLog=%d: %s", wlog, err)
+		}
+		zw.Release()
+	}
+
+	zr := NewReader(nil)
+	defer zr.Release()
+	for i := 0; i < 2; i++ {
+		zr.Reset(bytes.NewReader(bb.Bytes()), nil)
+		plainData, err := ioutil.ReadAll(zr)
+		if err != nil {
+			t.Fatalf("cannot read data: %s", err)
+		}
+		if !bytes.Equal(plainData, origData.Bytes()) {
+			t.Fatalf("unexpected data read; len(data)=%d, len(orig)=%d", len(plainData), origData.Len())
+		}
+		// buffer doesn't shrink, so 24 must be max value.
+		if len(zr.staticStreamBuf) <= 1<<24 {
+			t.Fatalf("stream buffer must grow to fit windowLog=24; got %d bytes", len(zr.staticStreamBuf))
+		}
+	}
+}
+
 func TestReaderBadUnderlyingReader(t *testing.T) {
 	r := &badReader{
 		b: Compress(nil, []byte(newTestString(64*1024, 30))),

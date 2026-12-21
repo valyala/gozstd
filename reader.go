@@ -23,8 +23,23 @@ static size_t ZSTD_initDStream_usingDDict_wrapper(uintptr_t ds, uintptr_t dict) 
     return ZSTD_DCtx_refDDict(zds, (ZSTD_DDict *)dict);
 }
 
-static size_t ZSTD_freeDStream_wrapper(uintptr_t ds) {
-    return ZSTD_freeDStream((ZSTD_DStream*)ds);
+// Same as ZSTD_MAXWINDOWSIZE_DEFAULT from zstd_decompress.c,
+// which limits window size for ZSTD_createDStream.
+#define GOZSTD_MAX_WINDOW_SIZE ((1ULL << ZSTD_WINDOWLOG_LIMIT_DEFAULT) + 1)
+
+static size_t ZSTD_estimateDStreamSize_fromFrame_wrapper(uintptr_t src, size_t srcSize) {
+    ZSTD_FrameHeader zfh;
+    size_t const rv = ZSTD_getFrameHeader(&zfh, (const void*)src, srcSize);
+    if (ZSTD_isError(rv)) {
+        return rv;
+    }
+    if (rv > 0) {
+        return (size_t)-ZSTD_error_srcSize_wrong;
+    }
+    if (zfh.windowSize > GOZSTD_MAX_WINDOW_SIZE) {
+        return (size_t)-ZSTD_error_frameParameter_windowTooLarge;
+    }
+    return ZSTD_estimateDStreamSize((size_t)zfh.windowSize);
 }
 
 static size_t ZSTD_decompressStream_wrapper(uintptr_t ds, uintptr_t output, uintptr_t input) {
@@ -43,6 +58,7 @@ import (
 var (
 	dstreamInBufSize  = C.ZSTD_DStreamInSize()
 	dstreamOutBufSize = C.ZSTD_DStreamOutSize()
+	streamInitSize    = int(C.ZSTD_estimateDStreamSize(1 << C.ZSTD_WINDOWLOG_MIN))
 )
 
 // Reader implements zstd reader.
@@ -54,8 +70,12 @@ type Reader struct {
 	inBuf  *C.ZSTD_inBuffer
 	outBuf *C.ZSTD_outBuffer
 
-	inBufGo  cMemPtr
-	outBufGo cMemPtr
+	inBufGo  []byte
+	outBufGo []byte
+
+	staticStreamBuf []byte
+
+	frameStart bool
 
 	limit int
 }
@@ -72,29 +92,19 @@ func NewReader(r io.Reader) *Reader {
 //
 // Call Release when the Reader is no longer needed.
 func NewReaderDict(r io.Reader, dd *DDict) *Reader {
-	ds := C.ZSTD_createDStream()
-	initDStream(ds, dd)
-
-	inBuf := (*C.ZSTD_inBuffer)(C.calloc(1, C.sizeof_ZSTD_inBuffer))
-	inBuf.src = C.calloc(1, dstreamInBufSize)
-	inBuf.size = 0
-	inBuf.pos = 0
-
-	outBuf := (*C.ZSTD_outBuffer)(C.calloc(1, C.sizeof_ZSTD_outBuffer))
-	outBuf.dst = C.calloc(1, dstreamOutBufSize)
-	outBuf.size = 0
-	outBuf.pos = 0
-
 	zr := &Reader{
-		r:      r,
-		ds:     ds,
-		dd:     dd,
-		inBuf:  inBuf,
-		outBuf: outBuf,
+		r:          r,
+		dd:         dd,
+		inBuf:      &C.ZSTD_inBuffer{},
+		outBuf:     &C.ZSTD_outBuffer{},
+		inBufGo:    make([]byte, dstreamInBufSize),
+		outBufGo:   make([]byte, dstreamOutBufSize),
+		frameStart: true,
 	}
 
-	zr.inBufGo = cMemPtr(zr.inBuf.src)
-	zr.outBufGo = cMemPtr(zr.outBuf.dst)
+	zr.initStaticDStream(streamInitSize)
+	zr.inBuf.src = unsafe.Pointer(&zr.inBufGo[0])
+	zr.outBuf.dst = unsafe.Pointer(&zr.outBufGo[0])
 
 	runtime.SetFinalizer(zr, freeDStream)
 	return zr
@@ -106,12 +116,46 @@ func (zr *Reader) Reset(r io.Reader, dd *DDict) {
 	zr.inBuf.pos = 0
 	zr.outBuf.size = 0
 	zr.outBuf.pos = 0
+	zr.frameStart = true
 	zr.limit = 0
 
 	zr.dd = dd
 	initDStream(zr.ds, zr.dd)
 
 	zr.r = r
+}
+
+func (zr *Reader) initStaticDStream(size int) {
+	zr.staticStreamBuf = make([]byte, size)
+	zr.ds = C.ZSTD_initStaticDStream(unsafe.Pointer(&zr.staticStreamBuf[0]), C.size_t(size))
+	if zr.ds == nil {
+		panic("cannot initStaticDStream")
+	}
+	initDStream(zr.ds, zr.dd)
+}
+
+func (zr *Reader) ensureDStreamSize() error {
+	for {
+		estimatedBufSize := C.ZSTD_estimateDStreamSize_fromFrame_wrapper(
+			C.uintptr_t(uintptr(unsafe.Pointer(&zr.inBufGo[0]))+uintptr(zr.inBuf.pos)),
+			zr.inBuf.size-zr.inBuf.pos)
+		if C.ZSTD_getErrorCode(estimatedBufSize) != 0 {
+			if C.ZSTD_getErrorCode(estimatedBufSize) == C.ZSTD_error_srcSize_wrong {
+				// inBuf doesn't have complete frameHeader.
+				if err := zr.fillInBuf(); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("cannot estimate stream size: %s", errStr(estimatedBufSize))
+		}
+		if int(estimatedBufSize) <= len(zr.staticStreamBuf) {
+			return nil
+		}
+		zr.initStaticDStream(int(estimatedBufSize))
+		return nil
+	}
+
 }
 
 func initDStream(ds *C.ZSTD_DStream, dd *DDict) {
@@ -137,18 +181,15 @@ func (zr *Reader) Release() {
 		return
 	}
 
-	result := C.ZSTD_freeDStream_wrapper(
-		C.uintptr_t(uintptr(unsafe.Pointer(zr.ds))))
-	ensureNoError("ZSTD_freeDStream", result)
 	zr.ds = nil
 
-	C.free(zr.inBuf.src)
-	C.free(unsafe.Pointer(zr.inBuf))
 	zr.inBuf = nil
+	zr.inBufGo = nil
 
-	C.free(zr.outBuf.dst)
-	C.free(unsafe.Pointer(zr.outBuf))
 	zr.outBuf = nil
+	zr.outBufGo = nil
+
+	zr.staticStreamBuf = nil
 
 	zr.r = nil
 	zr.dd = nil
@@ -215,6 +256,11 @@ func (zr *Reader) fillOutBuf() error {
 	}
 
 tryDecompressAgain:
+	if zr.frameStart {
+		if err := zr.ensureDStreamSize(); err != nil {
+			return err
+		}
+	}
 	// Try decompressing inBuf into outBuf.
 	zr.outBuf.size = dstreamOutBufSize
 	zr.outBuf.pos = 0
@@ -229,7 +275,7 @@ tryDecompressAgain:
 	if C.ZSTD_getErrorCode(result) != 0 {
 		return fmt.Errorf("cannot decompress data: %s", errStr(result))
 	}
-
+	zr.frameStart = result == 0
 	if zr.outBuf.size > 0 {
 		// Something has been decompressed to outBuf. Return it.
 		return nil
